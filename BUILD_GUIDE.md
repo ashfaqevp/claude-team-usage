@@ -320,10 +320,20 @@ exactly what to paste into the Supabase SQL editor.
    config every 30s).
 
 3. Add a sync step to the 30s timer: read local-log.jsonl, POST rows not yet synced
-   (track a cursor in globalState) to <url>/rest/v1/usage_snapshots with the publishable key (aka anon key)
+   (track a cursor — NOT in globalState, see note below) to <url>/rest/v1/usage_snapshots with the publishable key (aka anon key)
    (headers: apikey, Authorization Bearer, Prefer: return=minimal). Map local fields
    to table columns; convert epoch resets_at to ISO. Advance the cursor only on HTTP
    success. If url/key are unset, skip sync silently — local features still work.
+
+   > **Correction (learned the hard way).** Do not keep the cursor in VS Code's
+   > `context.globalState`: it is wiped on extension reinstall / `.vsix` upgrade, which
+   > sends the cursor to 0 and re-uploads the ENTIRE log. With non-idempotent inserts
+   > that appended a full duplicate copy of history every time — 60% of
+   > `usage_snapshots` (25,055 of 41,735 rows) turned out to be exact duplicates, one
+   > snapshot existing 36 times, and the re-uploads also created out-of-order rows that
+   > break cost-delta computation. Persist it beside the log instead
+   > (`~/.claude/team-usage/sync-cursor.json`, see `extension/src/syncCursor.ts`) and
+   > make the server side idempotent too (`supabase/schema.sql` Phase 13).
 
 4. Update the status bar and panel to call get_team_window_summary() via
    <url>/rest/v1/rpc/get_team_window_summary (publishable key). Compute the current user's

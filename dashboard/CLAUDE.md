@@ -135,6 +135,17 @@ that's what the server routes match against.
   no history at all (or a brand-new Room) shows the "No usage yet" empty card; a fetch
   failure shows a separate error card with retry; a Room with history but no
   `rooms.room_name` yet shows a "Name your Room" prompt banner.
+- **Partial failure degrades, it does not blank the Room.** `getRoomPayload` runs five
+  queries; only the `usage_snapshots` read and the two tiny `rooms`/`admins` lookups
+  throw a 500, because the snapshot read supplies both the member list and the
+  rate-limit fallback. The `get_room_window_summary` RPC and the `daily_usage` rollup
+  are treated as enrichment: on error they come back empty and their name is pushed
+  onto `degraded[]` in the payload. An errored summary deliberately takes the same path
+  as an empty one, so the 5h/7d header still renders from the newest snapshot. This
+  exists because of the Phase 12 outage — that one RPC timing out blanked the entire
+  page even though the other four queries had succeeded. **If you render `dailyUsage`
+  or `roomWindowSummary`, check `degraded` first**: empty-because-errored must not be
+  presented as a confident zero, which would read as "this Room is idle".
 - shadcn-vue components live in `app/components/ui/` (Tailwind v4 + reka-ui under the
   hood, via `components.json`). Import them explicitly (`import { Button } from
   '@/components/ui/button'`) rather than relying on Nuxt's component auto-import —

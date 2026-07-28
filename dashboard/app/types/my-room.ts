@@ -54,4 +54,9 @@ export interface MyRoomResponse {
   latestPerUser: LatestPerUserRow[]
   sessionContexts: SessionContextRow[]
   dailyUsage: DailyUsageRow[]
+  // Names of the payload parts whose query failed, so the Room renders degraded
+  // rather than blank (see server/utils/roomData.ts). Empty on a healthy response.
+  // A non-empty value means the corresponding field is [] because of an ERROR, not
+  // because the Room is idle — surface it rather than showing a confident zero.
+  degraded?: string[]
 }
