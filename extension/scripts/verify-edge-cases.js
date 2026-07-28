@@ -6,6 +6,17 @@
 
 const assert = require('assert');
 const { sessionCostDeltas, sessionTokenDeltas, summarizeCurrentWindow, dailyPeaks } = require('../out/usage');
+const fsx = require('fs');
+const pathx = require('path');
+const osx = require('os');
+const {
+  readCompleteLines,
+  resolveCursor,
+  writeStoredCursor,
+  readStoredCursor,
+  cursorPathFor,
+  byteOffsetAfterLines,
+} = require('../out/syncCursor');
 
 let passed = 0;
 
@@ -221,6 +232,119 @@ check('edge case 13c: per-session context usage shown separately for two active 
   assert.strictEqual(summary.sessionContexts.length, 2);
   assert.strictEqual(byId['abc123de'], 62);
   assert.strictEqual(byId['def456gh'], 12);
+});
+
+// --- sync cursor (extension/src/syncCursor.ts) -----------------------------------
+// These guard the bug that filled usage_snapshots with 60% duplicates: the cursor used
+// to live in VS Code's context.globalState, which is wiped on reinstall/.vsix upgrade,
+// re-uploading the whole log every time. The invariant throughout is asymmetric —
+// re-syncing is harmless (the server dedupes), SKIPPING rows loses usage permanently,
+// so anything ambiguous must resolve to 0 and re-upload.
+
+function withTempLog(lines, fn) {
+  const dir = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'cr-cursor-'));
+  const logFile = pathx.join(dir, 'local-log.jsonl');
+  const write = (ls) => fsx.writeFileSync(logFile, ls.map((l) => l + '\n').join(''), 'utf8');
+  write(lines);
+  try {
+    return fn(logFile, write);
+  } finally {
+    fsx.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+check('sync cursor: survives a globalState wipe (the duplicate-storm bug)', () => {
+  withTempLog(['a', 'b', 'c'], (logFile) => {
+    const log = readCompleteLines(logFile);
+    writeStoredCursor(logFile, log, log.lines.length);
+    // legacyCursor = 0 simulates globalState having been wiped by a reinstall.
+    // Before the fix this re-uploaded everything; now the sidecar wins.
+    assert.strictEqual(resolveCursor(logFile, log, 0), 3);
+  });
+});
+
+check('sync cursor: only new lines are pending after an append', () => {
+  withTempLog(['a', 'b'], (logFile, write) => {
+    writeStoredCursor(logFile, readCompleteLines(logFile), 2);
+    write(['a', 'b', 'c', 'd']);
+    const grown = readCompleteLines(logFile);
+    const cursor = resolveCursor(logFile, grown, 0);
+    assert.strictEqual(cursor, 2);
+    assert.deepStrictEqual(grown.lines.slice(cursor), ['c', 'd']);
+  });
+});
+
+check('sync cursor: truncated log resets to 0 rather than skipping live rows', () => {
+  withTempLog(['aaaa', 'bbbb', 'cccc', 'dddd'], (logFile, write) => {
+    writeStoredCursor(logFile, readCompleteLines(logFile), 4);
+    write(['zzzz']); // rotated: far smaller than the recorded byte offset
+    assert.strictEqual(resolveCursor(logFile, readCompleteLines(logFile), 0), 0);
+  });
+});
+
+check('sync cursor: same-size replacement is caught by the fingerprint', () => {
+  withTempLog(['aaaa', 'bbbb'], (logFile, write) => {
+    writeStoredCursor(logFile, readCompleteLines(logFile), 2);
+    write(['xxxx', 'yyyy']); // byte-identical length, different content
+    assert.strictEqual(resolveCursor(logFile, readCompleteLines(logFile), 0), 0);
+  });
+});
+
+check('sync cursor: a log under the 4KB fingerprint window still advances as it grows', () => {
+  // Regression guard: fingerprinting a fixed 4KB window of a small file would rehash
+  // different bytes on every append and read as a rotation, resetting forever.
+  withTempLog(['a'], (logFile, write) => {
+    let expected = 1;
+    for (const next of [['a', 'b'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd']]) {
+      writeStoredCursor(logFile, readCompleteLines(logFile), expected);
+      write(next);
+      const log = readCompleteLines(logFile);
+      assert.strictEqual(resolveCursor(logFile, log, 0), expected);
+      expected = log.lines.length;
+    }
+  });
+});
+
+check('sync cursor: legacy globalState value is adopted when no sidecar exists', () => {
+  withTempLog(['a', 'b', 'c'], (logFile) => {
+    // Upgrading to the sidecar must not itself re-upload the whole log.
+    assert.strictEqual(resolveCursor(logFile, readCompleteLines(logFile), 2), 2);
+    // ...and a nonsense legacy value can never push the cursor past the log.
+    assert.strictEqual(resolveCursor(logFile, readCompleteLines(logFile), 999), 3);
+    assert.strictEqual(resolveCursor(logFile, readCompleteLines(logFile), -5), 0);
+  });
+});
+
+check('sync cursor: corrupt sidecar is treated as absent, not trusted', () => {
+  withTempLog(['a', 'b'], (logFile) => {
+    fsx.writeFileSync(cursorPathFor(logFile), '{not json', 'utf8');
+    assert.strictEqual(readStoredCursor(logFile), null);
+    assert.strictEqual(resolveCursor(logFile, readCompleteLines(logFile), 0), 0);
+  });
+});
+
+check('sync cursor: partial trailing line is never counted as synced', () => {
+  const dir = fsx.mkdtempSync(pathx.join(osx.tmpdir(), 'cr-cursor-'));
+  const logFile = pathx.join(dir, 'local-log.jsonl');
+  try {
+    fsx.writeFileSync(logFile, 'a\nb\nhalf-writ', 'utf8');
+    const log = readCompleteLines(logFile);
+    assert.deepStrictEqual(log.lines, ['a', 'b']);
+    // Byte offset must stop at the last newline, excluding the in-progress line.
+    assert.strictEqual(byteOffsetAfterLines(log.raw, 2), 4);
+  } finally {
+    fsx.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+check('sync cursor: multi-byte characters use byte length, not character count', () => {
+  withTempLog(['ééé', 'b'], (logFile) => {
+    const log = readCompleteLines(logFile);
+    // 3 x 2-byte chars + newline = 7 bytes, not 4.
+    assert.strictEqual(byteOffsetAfterLines(log.raw, 1), 7);
+    writeStoredCursor(logFile, log, 2);
+    assert.strictEqual(resolveCursor(logFile, readCompleteLines(logFile), 0), 2);
+  });
 });
 
 console.log(`\n${passed} passed`);

@@ -4,17 +4,18 @@
 // and if Supabase isn't configured (or is unreachable) local features are unaffected.
 
 import * as vscode from 'vscode';
-import * as fs from 'fs';
 import * as os from 'os';
 import { insertRows, isSupabaseConfigured } from './supabaseClient';
 import { resolveIdentity } from './identity';
 import { readClaudeAccountEmail } from './claudeAccount';
+import { LogContents, readCompleteLines, resolveCursor, writeStoredCursor } from './syncCursor';
 
-// Cursor is a count of complete lines already synced. This assumes local-log.jsonl
-// is only ever appended to (true today, per usage-logger.js) — if it's ever rotated
-// or truncated, the cursor would stay ahead of the new file's length and skip sync
-// until it catches back up.
-const SYNC_CURSOR_KEY = 'claudeUsage.syncCursorLines';
+// The sync cursor used to live here in context.globalState, which VS Code wipes on
+// extension reinstall / .vsix upgrade — sending it back to 0 and re-uploading the whole
+// local log every time. That is what filled usage_snapshots with duplicates. It now
+// lives in a sidecar file beside the log; see syncCursor.ts for the full story. This
+// key is retained only so the old value can be adopted once and then retired.
+const LEGACY_SYNC_CURSOR_KEY = 'claudeUsage.syncCursorLines';
 const TABLE = 'usage_snapshots';
 
 function epochSecondsToIso(v: unknown): string | null {
@@ -65,34 +66,23 @@ function mapToRow(parsed: unknown, userName: string, machine: string): Record<st
   };
 }
 
-/**
- * Reads only newline-terminated lines so a write-in-progress on the log file never
- * gets split mid-line; the number of "\n" bytes is the true count of complete lines
- * regardless of whether the file currently ends with a trailing newline.
- */
-function readCompleteLines(logFile: string): string[] {
-  const raw = fs.readFileSync(logFile, 'utf8');
-  const newlineCount = (raw.match(/\n/g) || []).length;
-  return raw.split('\n').slice(0, newlineCount);
-}
-
 export async function syncLocalLog(context: vscode.ExtensionContext, logFile: string): Promise<void> {
   const cfg = vscode.workspace.getConfiguration('claudeUsage');
   const url = (cfg.get<string>('supabaseUrl') || '').trim();
   const anonKey = (cfg.get<string>('supabaseAnonKey') || '').trim();
   if (!isSupabaseConfigured(url, anonKey)) return;
 
-  let completeLines: string[];
+  let log: LogContents;
   try {
-    completeLines = readCompleteLines(logFile);
+    log = readCompleteLines(logFile);
   } catch {
     return;
   }
 
-  const cursor = context.globalState.get<number>(SYNC_CURSOR_KEY, 0);
-  if (cursor >= completeLines.length) return;
+  const cursor = resolveCursor(logFile, log, context.globalState.get<number>(LEGACY_SYNC_CURSOR_KEY, 0));
+  if (cursor >= log.lines.length) return;
 
-  const pending = completeLines.slice(cursor);
+  const pending = log.lines.slice(cursor);
   const userName = resolveIdentity();
   const machine = os.hostname();
   // Rows with no readable Claude account email are tagged 'unknown' so they land in
@@ -112,13 +102,31 @@ export async function syncLocalLog(context: vscode.ExtensionContext, logFile: st
   }
 
   if (rows.length === 0) {
-    await context.globalState.update(SYNC_CURSOR_KEY, completeLines.length);
+    await commitCursor(context, logFile, log);
     return;
   }
 
   const ok = await insertRows(url, anonKey, TABLE, rows);
   if (ok) {
-    await context.globalState.update(SYNC_CURSOR_KEY, completeLines.length);
+    await commitCursor(context, logFile, log);
   }
   // On failure, leave the cursor in place so the same rows are retried next tick.
+}
+
+/**
+ * Persists the cursor at the current end of the log, then retires the legacy
+ * globalState key so there is exactly one source of truth going forward. Order
+ * matters: the sidecar is written first, so a failure here can only ever leave the
+ * old key behind (harmless — it is only consulted when no sidecar exists, and it can
+ * only ever be behind the truth, which re-sends rows the server then dedupes).
+ */
+async function commitCursor(
+  context: vscode.ExtensionContext,
+  logFile: string,
+  log: LogContents
+): Promise<void> {
+  writeStoredCursor(logFile, log, log.lines.length);
+  if (context.globalState.get<number>(LEGACY_SYNC_CURSOR_KEY) !== undefined) {
+    await context.globalState.update(LEGACY_SYNC_CURSOR_KEY, undefined);
+  }
 }

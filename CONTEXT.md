@@ -162,7 +162,10 @@ dashboard), `supabase/` (shared schema, sibling to both), `CONTEXT.md`,
   no login, no auth. Cached in memory once per extension session.
 - `src/supabaseClient.ts` / `src/sync.ts` / `src/team.ts` — the extension's 30s timer
   (in `src/extension.ts`) now also uploads unsynced `local-log.jsonl` lines to
-  `usage_snapshots` (cursor tracked in `globalState`, only advanced on HTTP success)
+  `usage_snapshots` (cursor tracked in `src/syncCursor.ts`, only advanced on HTTP
+  success — it lives in `~/.claude/team-usage/sync-cursor.json`, NOT `globalState`,
+  which is wiped on reinstall and re-uploaded the whole log every time; see
+  `supabase/schema.sql` Phase 13)
   and calls `get_team_window_summary()` to show "you ≈ X% of the shared 5h limit
   (team at Y%)" in the status bar and panel. Sync is additive and silent: if
   `claudeUsage.supabaseUrl` / `claudeUsage.supabaseAnonKey` are unset, or the RPC is

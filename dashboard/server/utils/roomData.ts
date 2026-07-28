@@ -33,13 +33,37 @@ export async function getRoomPayload(event: H3Event, email: string) {
       .order('day', { ascending: false }),
   ])
 
-  for (const result of [roomResult, adminResult, summaryResult, recentResult, dailyResult]) {
+  // Split into "the Room is unrenderable without this" vs "this enriches the Room".
+  // Before Phase 12 any one of the five failing blanked the whole page: the window
+  // summary RPC was timing out, so the member grid, the rate-limit header and the
+  // history table all vanished even though their own queries had succeeded. Only the
+  // snapshot read is genuinely load-bearing — it supplies the member list AND the
+  // rate-limit fallback below — so only it (plus the two trivial lookups on 5-row
+  // tables, which can realistically only fail if the whole DB is unreachable) still
+  // throws. The summary RPC and the daily rollup degrade instead.
+  for (const result of [roomResult, adminResult, recentResult]) {
     if (result.error) {
       throw createError({ statusCode: 500, statusMessage: `Failed to load Room data: ${result.error.message}` })
     }
   }
 
-  const roomWindowSummary = summaryResult.data ?? []
+  // Named so the payload can say WHICH part is missing rather than silently showing
+  // zeroes — a Room with a broken summary must not look like an idle Room.
+  const degraded: string[] = []
+  for (const [part, result] of [
+    ['roomWindowSummary', summaryResult],
+    ['dailyUsage', dailyResult],
+  ] as const) {
+    if (result.error) {
+      degraded.push(part)
+      console.error(`[my-room] ${part} failed for ${email}, serving Room without it:`, result.error.message)
+    }
+  }
+
+  // An errored summary is treated exactly like an empty one, which is what engages the
+  // account-stats fallback further down — so the 5h/7d header still renders from the
+  // most recent snapshot instead of disappearing.
+  const roomWindowSummary = summaryResult.error ? [] : (summaryResult.data ?? [])
   const recentRows = recentResult.data ?? []
 
   // recentRows is already ordered newest-first. `new Map(entries)` is last-write-wins,
@@ -102,6 +126,7 @@ export async function getRoomPayload(event: H3Event, email: string) {
     roomWindowSummary,
     latestPerUser,
     sessionContexts,
-    dailyUsage: dailyResult.data ?? [],
+    dailyUsage: dailyResult.error ? [] : (dailyResult.data ?? []),
+    degraded,
   }
 }

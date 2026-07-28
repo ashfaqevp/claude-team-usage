@@ -2,11 +2,15 @@
     "name": "claude-room",
     "displayName": "Claude Room",
     "description": "See your Room's share of a shared Claude Pro/Max plan's 5-hour and 7-day limits.",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "publisher": "ashfaqe",
     "private": true,
     "icon": "media/icon.png",
     "homepage": "https://claude-room.vercel.app/",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/ashfaqevp/claude-team-usage.git"
+    },
     "engines": {
         "vscode": "^1.85.0"
     },
